@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 import { useMemo } from 'react';
 import type { L10n, Product } from '../data/menu';
 import { useMenuStore } from './menu';
+import { usePromo } from './promo';
 
 export const MAX_QTY = 99;
 
@@ -17,7 +18,17 @@ export interface Order {
   id: string;
   createdAt: string;
   lines: OrderLine[];
+  /** Сумма к оплате (уже со скидкой) */
   total: number;
+  /** Сумма до скидки (нет у старых заказов) */
+  subtotal?: number;
+  promoCode?: string;
+  discount?: number;
+}
+
+export interface OrderPromo {
+  promoCode?: string;
+  discount?: number;
 }
 
 interface CartState {
@@ -28,7 +39,9 @@ interface CartState {
   setQty: (id: string, qty: number) => void;
   remove: (id: string) => void;
   clear: () => void;
-  createOrder: () => Order | null;
+  /** Вернёт существующий заказ, если createOrder вернул бы именно его (ничего не изменилось) */
+  peekOrder: (promo?: OrderPromo) => Order | null;
+  createOrder: (promo?: OrderPromo) => Order | null;
   clearOrder: () => void;
 }
 
@@ -77,6 +90,21 @@ function nextOrderId(): string {
   return `G-${day}-${String(n).padStart(3, '0')}`;
 }
 
+function isSameOrder(
+  existing: Order,
+  lines: Record<string, number>,
+  summary: CartSummary,
+  promo?: OrderPromo,
+): boolean {
+  return (
+    existing.lines.length === summary.items.length &&
+    existing.lines.every((l) => lines[l.id] === l.qty) &&
+    (existing.subtotal ?? existing.total) === summary.total &&
+    (existing.promoCode ?? '') === (promo?.promoCode ?? '') &&
+    (existing.discount ?? 0) === (promo?.discount ?? 0)
+  );
+}
+
 export const useCart = create<CartState>()(
   persist(
     (set, get) => ({
@@ -103,20 +131,26 @@ export const useCart = create<CartState>()(
           return { lines: next };
         }),
 
-      clear: () => set({ lines: {} }),
+      clear: () => {
+        set({ lines: {} });
+        usePromo.getState().clear();
+      },
 
-      createOrder: () => {
+      peekOrder: (promo) => {
+        const summary = summarize(get().lines);
+        const existing = get().order;
+        if (summary.items.length === 0 || !existing) return null;
+        return isSameOrder(existing, get().lines, summary, promo) ? existing : null;
+      },
+
+      createOrder: (promo) => {
         const summary = summarize(get().lines);
         if (summary.items.length === 0) return null;
         const existing = get().order;
-        // Если корзина не менялась с момента последнего чека — оставляем тот же номер.
-        if (existing) {
-          const same =
-            existing.lines.length === summary.items.length &&
-            existing.lines.every((l) => get().lines[l.id] === l.qty) &&
-            existing.total === summary.total;
-          if (same) return existing;
-        }
+        // Если корзина и промокод не менялись с момента последнего чека — оставляем тот же номер.
+        if (existing && isSameOrder(existing, get().lines, summary, promo)) return existing;
+
+        const discount = Math.max(0, Math.min(promo?.discount ?? 0, summary.total));
         const order: Order = {
           id: nextOrderId(),
           createdAt: new Date().toISOString(),
@@ -126,13 +160,18 @@ export const useCart = create<CartState>()(
             price: i.product.price,
             name: i.product.name,
           })),
-          total: summary.total,
+          subtotal: summary.total,
+          total: summary.total - discount,
+          ...(discount > 0 && promo?.promoCode ? { promoCode: promo.promoCode, discount } : {}),
         };
         set({ order });
         return order;
       },
 
-      clearOrder: () => set({ order: null }),
+      clearOrder: () => {
+        set({ order: null });
+        usePromo.getState().clear();
+      },
     }),
     {
       name: 'gaijin-cart',
