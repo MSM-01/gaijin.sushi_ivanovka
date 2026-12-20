@@ -76,6 +76,19 @@ function ReceiptBody({ order, size, large }: { order: Order; size: number; large
         })}
       </ul>
 
+      {order.discount ? (
+        <div className="mt-3 space-y-1 text-[0.9em]">
+          <div className="flex justify-between text-neutral-500">
+            <span>{t('receipt.subtotal')}</span>
+            <span className="tabular-nums">{money(order.subtotal ?? order.total + order.discount)}</span>
+          </div>
+          <div className="flex justify-between font-bold">
+            <span>{t('receipt.discount')}{order.promoCode ? ` (${order.promoCode})` : ''}</span>
+            <span className="tabular-nums">−{money(order.discount)}</span>
+          </div>
+        </div>
+      ) : null}
+
       <div className="mt-4 flex items-end justify-between gap-3">
         <span className="text-[1em] font-bold">{t('receipt.total')}</span>
         <span className="text-[1.9em] font-extrabold leading-none tabular-nums">{money(order.total)}</span>
@@ -109,6 +122,7 @@ export default function ReceiptPage() {
       const name = line.name ? tr(line.name) : product ? tr(product.name) : line.id;
       return `${name} — ${line.qty} × ${money(line.price)} = ${money(line.price * line.qty)}`;
     }),
+    ...(order.discount ? [`${t('receipt.discount')}: −${money(order.discount)}`] : []),
     `${t('receipt.total')}: ${money(order.total)}`,
   ].join('\n');
   const whatsappNumber = INFO.whatsapp.replace(/\D/g, '');

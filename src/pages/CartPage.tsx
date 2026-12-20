@@ -1,15 +1,22 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Maximize, MessageCircle, ShoppingBag, Trash2 } from 'lucide-react';
+import { ArrowLeft, Maximize, MessageCircle, ShoppingBag, Tag, Trash2 } from 'lucide-react';
 import CartItem from '../components/CartItem';
-import { useCart, useCartSummary } from '../store/cart';
+import { useCart, useCartSummary, type AppliedPromo } from '../store/cart';
+import { apiRequest } from '../lib/api';
 import { useI18n } from '../i18n/useI18n';
 import { INFO } from '../data/info';
 
 export default function CartPage() {
   const { t, money, tr } = useI18n();
   const navigate = useNavigate();
-  const { items, count, total } = useCartSummary();
+  const { items, count, total, discount, payable } = useCartSummary();
+  const promo = useCart((s) => s.promo);
+  const setPromo = useCart((s) => s.setPromo);
+  const markPromoRedeemed = useCart((s) => s.markPromoRedeemed);
+  const [promoInput, setPromoInput] = useState('');
+  const [promoError, setPromoError] = useState('');
+  const [promoBusy, setPromoBusy] = useState(false);
   const clear = useCart((s) => s.clear);
   const createOrder = useCart((s) => s.createOrder);
   const [orderComment, setOrderComment] = useState('');
@@ -38,12 +45,55 @@ export default function CartPage() {
     if (window.confirm(t('cart.confirmClear'))) clear();
   };
 
-  const handleCheckout = () => {
+  const applyPromo = async () => {
+    const code = promoInput.trim();
+    if (!code) return;
+    setPromoBusy(true);
+    setPromoError('');
+    try {
+      const result = await apiRequest<AppliedPromo>('/promo/validate', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+      setPromo({ code: result.code, type: result.type, value: result.value });
+      setPromoInput('');
+    } catch (error) {
+      setPromoError(error instanceof Error ? error.message : 'Не удалось проверить промокод.');
+    } finally {
+      setPromoBusy(false);
+    }
+  };
+
+  /** Списывает использование промокода один раз за заказ. Возвращает false, если промокод уже недействителен. */
+  const redeemPromo = async (): Promise<boolean> => {
+    if (!promo || promo.redeemed) return true;
+    try {
+      await apiRequest<void>('/promo/redeem', { method: 'POST', body: JSON.stringify({ code: promo.code }) });
+      markPromoRedeemed();
+      return true;
+    } catch (error) {
+      setPromo(null);
+      setPromoError(error instanceof Error ? error.message : 'Промокод больше не действует.');
+      return false;
+    }
+  };
+
+  const handleCheckout = async () => {
+    if (promoBusy) return;
+    setPromoBusy(true);
+    const ok = await redeemPromo();
+    setPromoBusy(false);
+    if (!ok) return;
     const order = createOrder();
     if (order) navigate('/receipt');
   };
 
-  const handleWhatsAppSend = () => {
+  const handleWhatsAppSend = async () => {
+    if (promoBusy) return;
+    setPromoBusy(true);
+    const ok = await redeemPromo();
+    setPromoBusy(false);
+    if (!ok) return;
     const order = createOrder();
     if (!order) return;
     const comment = orderComment.trim();
@@ -55,6 +105,9 @@ export default function CartPage() {
         const lineTotal = (line.price * line.qty).toLocaleString('ru-RU');
         return `• ${name} × ${line.qty} — ${lineTotal} с`;
       }),
+      ...(order.discount
+        ? [`Промокод ${order.promoCode}: −${order.discount.toLocaleString('ru-RU')} с`]
+        : []),
       `Итого: ${order.total.toLocaleString('ru-RU')} с`,
       ...(comment ? [`Комментарий: ${comment}`] : []),
     ].join('\n');
@@ -110,9 +163,62 @@ export default function CartPage() {
               <span className="font-bold tabular-nums">{count} {t('cart.pcs')}</span>
             </div>
             
+            <div className="mt-4 border-t border-line pt-4">
+              {promo ? (
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-green-500/10 px-3 py-2.5 text-sm">
+                  <span className="flex min-w-0 items-center gap-2 font-bold text-green-700">
+                    <Tag size={16} className="shrink-0" />
+                    <span className="truncate">
+                      {promo.code} · {promo.type === 'PERCENT' ? `−${promo.value}%` : `−${money(promo.value)}`}
+                    </span>
+                  </span>
+                  {!promo.redeemed && (
+                    <button type="button" onClick={() => setPromo(null)} className="shrink-0 text-xs font-bold text-mute underline">
+                      {t('cart.promoRemove')}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void applyPromo();
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    aria-label={t('cart.promo')}
+                    placeholder={t('cart.promoPlaceholder')}
+                    value={promoInput}
+                    maxLength={32}
+                    autoCapitalize="characters"
+                    onChange={(event) => setPromoInput(event.target.value.toUpperCase())}
+                    className="admin-input min-w-0 flex-1 !text-sm uppercase"
+                  />
+                  <button type="submit" disabled={promoBusy || !promoInput.trim()} className="btn-secondary min-h-11 shrink-0 !px-4 text-sm">
+                    {t('cart.promoApply')}
+                  </button>
+                </form>
+              )}
+              {promoError && <p role="alert" className="mt-2 text-xs font-semibold text-brand">{promoError}</p>}
+            </div>
+
+            {discount > 0 && (
+              <>
+                <div className="mt-3 flex items-center justify-between text-sm text-mute">
+                  <span>{t('cart.subtotal')}</span>
+                  <span className="tabular-nums">{money(total)}</span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-sm font-bold text-green-700">
+                  <span>{t('cart.discount')}</span>
+                  <span className="tabular-nums">−{money(discount)}</span>
+                </div>
+              </>
+            )}
+
             <div className="mt-2 flex items-end justify-between">
               <span className="text-base font-bold">{t('cart.total')}</span>
-              <span className="text-2xl font-extrabold text-brand tabular-nums">{money(total)}</span>
+              <span className="text-2xl font-extrabold text-brand tabular-nums">{money(payable)}</span>
             </div>
 
             <div className="mt-4">
@@ -135,14 +241,14 @@ export default function CartPage() {
             {whatsappNumber && (
               <button
                 type="button"
-                onClick={handleWhatsAppSend}
+                onClick={() => void handleWhatsAppSend()}
                 className="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-full bg-[#25D366] px-5 text-lg font-extrabold text-white shadow-lg transition hover:bg-[#1fb85a] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#25D366]"
               >
                 <MessageCircle size={22} />
                 {t('cart.sendWhatsApp')}
               </button>
             )}
-            <button type="button" onClick={handleCheckout} className="btn-primary mt-3 min-h-14 w-full text-lg">
+            <button type="button" onClick={() => void handleCheckout()} disabled={promoBusy} className="btn-primary mt-3 min-h-14 w-full text-lg">
               <Maximize size={22} />
               {t('cart.checkout')}
             </button>

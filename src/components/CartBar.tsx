@@ -9,7 +9,7 @@ import { useI18n } from '../i18n/useI18n';
  * не зависит от контейнера меню и всегда закреплена внизу экрана.
  */
 export default function CartBar() {
-  const { count, total } = useCartSummary();
+  const { count, payable: total } = useCartSummary();
   const { t, money } = useI18n();
   if (count === 0) return null;
 

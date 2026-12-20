@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { ImagePlus, Languages, LogOut, Plus, Save, Trash2, X } from 'lucide-react';
+import { ImagePlus, Languages, LogOut, Plus, Save, Tag, Trash2, X } from 'lucide-react';
 import ProductImage from '../components/ProductImage';
 import { apiRequest, uploadBinary } from '../lib/api';
 import { compressImage } from '../lib/image';
@@ -95,6 +95,36 @@ async function withTranslations<T extends TextFields>(form: T, original?: TextFi
   return { ...form, ...updates };
 }
 
+interface AdminPromo {
+  id: string;
+  code: string;
+  type: 'PERCENT' | 'FIXED';
+  value: number;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  active: boolean;
+}
+
+interface PromoForm {
+  code: string;
+  type: 'PERCENT' | 'FIXED';
+  value: string;
+  maxUses: string;
+  duration: string;
+  unit: 'minutes' | 'hours' | 'days';
+}
+
+const blankPromo: PromoForm = { code: '', type: 'PERCENT', value: '', maxUses: '', duration: '', unit: 'hours' };
+const UNIT_MINUTES = { minutes: 1, hours: 60, days: 1440 } as const;
+
+function promoStatus(promo: AdminPromo): string {
+  if (!promo.active) return 'Отключён';
+  if (promo.expiresAt && new Date(promo.expiresAt) <= new Date()) return 'Срок истёк';
+  if (promo.maxUses !== null && promo.usedCount >= promo.maxUses) return 'Лимит исчерпан';
+  return 'Действует';
+}
+
 interface Catalog {
   categories: AdminCategory[];
   products: AdminProduct[];
@@ -150,6 +180,8 @@ export default function AdminPage() {
   const [productForm, setProductForm] = useState<ProductForm>(blankProduct());
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const [promos, setPromos] = useState<AdminPromo[]>([]);
+  const [promoForm, setPromoForm] = useState<PromoForm>(blankPromo);
   const [busy, setBusy] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [imageUploading, setImageUploading] = useState(false);
@@ -192,12 +224,19 @@ export default function AdminPage() {
       .finally(() => setCheckingSession(false));
   }, []);
 
+  const loadPromos = useCallback(async () => {
+    setPromos(await apiRequest<AdminPromo[]>('/admin/promos'));
+  }, []);
+
   useEffect(() => {
     if (!authenticated) return;
+    loadPromos().catch((loadError: unknown) => {
+      setError(loadError instanceof Error ? loadError.message : 'Не удалось загрузить промокоды.');
+    });
     loadCatalog().catch((loadError: unknown) => {
       setError(loadError instanceof Error ? loadError.message : 'Не удалось загрузить каталог.');
     });
-  }, [authenticated, loadCatalog]);
+  }, [authenticated, loadCatalog, loadPromos]);
 
   const runAction = async (action: () => Promise<void>, successMessage: string) => {
     setBusy(true);
@@ -231,7 +270,42 @@ export default function AdminPage() {
       await apiRequest<void>('/admin/logout', { method: 'POST' });
       setAuthenticated(false);
       setCatalog({ categories: [], products: [] });
+      setPromos([]);
     }, 'Вы вышли из панели.');
+  };
+
+  const handlePromoSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await runAction(async () => {
+      const duration = promoForm.duration.trim() ? Number(promoForm.duration) * UNIT_MINUTES[promoForm.unit] : null;
+      await apiRequest('/admin/promos', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: promoForm.code,
+          type: promoForm.type,
+          value: Number(promoForm.value),
+          maxUses: promoForm.maxUses.trim() ? Number(promoForm.maxUses) : null,
+          durationMinutes: duration,
+        }),
+      });
+      await loadPromos();
+      setPromoForm(blankPromo);
+    }, 'Промокод создан.');
+  };
+
+  const togglePromo = async (promo: AdminPromo) => {
+    await runAction(async () => {
+      await apiRequest(`/admin/promos/${promo.id}`, { method: 'PATCH', body: JSON.stringify({ active: !promo.active }) });
+      await loadPromos();
+    }, promo.active ? 'Промокод отключён.' : 'Промокод включён.');
+  };
+
+  const removePromo = async (promo: AdminPromo) => {
+    if (!window.confirm(`Удалить промокод ${promo.code}?`)) return;
+    await runAction(async () => {
+      await apiRequest<void>(`/admin/promos/${promo.id}`, { method: 'DELETE' });
+      await loadPromos();
+    }, 'Промокод удалён.');
   };
 
   const handleCategorySubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -464,6 +538,108 @@ export default function AdminPage() {
         </form>
       ) : (
         <div className="space-y-8">
+          <section className="rounded-3xl border border-line bg-surface p-4 sm:p-6">
+            <h2 className="mb-5 flex items-center gap-2 font-display text-xl"><Tag size={20} /> Промокоды</h2>
+            <form onSubmit={handlePromoSubmit} className="grid gap-3 sm:grid-cols-2">
+              <label className="admin-label">
+                Код (пусто — создастся автоматически)
+                <input
+                  value={promoForm.code}
+                  maxLength={32}
+                  placeholder="например, SUSHI15"
+                  onChange={(event) => setPromoForm({ ...promoForm, code: event.target.value.toUpperCase() })}
+                  className="admin-input uppercase"
+                />
+              </label>
+              <label className="admin-label">
+                Тип скидки
+                <select value={promoForm.type} onChange={(event) => setPromoForm({ ...promoForm, type: event.target.value as PromoForm['type'] })} className="admin-input">
+                  <option value="PERCENT">Процент (%)</option>
+                  <option value="FIXED">Фиксированная сумма (сом)</option>
+                </select>
+              </label>
+              <label className="admin-label">
+                {promoForm.type === 'PERCENT' ? 'Скидка, %' : 'Скидка, сом'}
+                <input
+                  required
+                  type="number"
+                  min="1"
+                  max={promoForm.type === 'PERCENT' ? 100 : undefined}
+                  step="1"
+                  value={promoForm.value}
+                  onChange={(event) => setPromoForm({ ...promoForm, value: event.target.value })}
+                  className="admin-input"
+                />
+              </label>
+              <label className="admin-label">
+                Сколько раз можно использовать (пусто — без ограничений)
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={promoForm.maxUses}
+                  onChange={(event) => setPromoForm({ ...promoForm, maxUses: event.target.value })}
+                  className="admin-input"
+                />
+              </label>
+              <div className="admin-label sm:col-span-2">
+                Срок действия с момента создания (пусто — бессрочно)
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    aria-label="Срок действия"
+                    value={promoForm.duration}
+                    onChange={(event) => setPromoForm({ ...promoForm, duration: event.target.value })}
+                    className="admin-input min-w-0 flex-1"
+                  />
+                  <select aria-label="Единица срока" value={promoForm.unit} onChange={(event) => setPromoForm({ ...promoForm, unit: event.target.value as PromoForm['unit'] })} className="admin-input !w-auto">
+                    <option value="minutes">минут</option>
+                    <option value="hours">часов</option>
+                    <option value="days">дней</option>
+                  </select>
+                </div>
+              </div>
+              <button type="submit" disabled={busy} className="btn-primary sm:col-span-2">
+                <Plus size={18} />
+                Создать промокод
+              </button>
+            </form>
+
+            <ul className="mt-5 divide-y divide-line">
+              {promos.length === 0 && <li className="py-3 text-sm text-mute">Промокодов пока нет.</li>}
+              {promos.map((promo) => {
+                const status = promoStatus(promo);
+                return (
+                  <li key={promo.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <div className="min-w-0">
+                      <p className="font-extrabold tracking-wide">
+                        {promo.code}{' '}
+                        <span className="font-bold text-brand">
+                          {promo.type === 'PERCENT' ? `−${promo.value}%` : `−${promo.value.toLocaleString('ru-RU')} с`}
+                        </span>
+                      </p>
+                      <p className="text-xs text-mute">
+                        {status} · использовано {promo.usedCount}{promo.maxUses !== null ? ` из ${promo.maxUses}` : ' (без лимита)'}
+                        {' · '}
+                        {promo.expiresAt ? `до ${new Date(promo.expiresAt).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}` : 'бессрочный'}
+                      </p>
+                    </div>
+                    <div className="flex gap-2">
+                      <button type="button" disabled={busy} onClick={() => void togglePromo(promo)} className="btn-secondary min-h-10">
+                        {promo.active ? 'Отключить' : 'Включить'}
+                      </button>
+                      <button type="button" disabled={busy} onClick={() => void removePromo(promo)} className="icon-btn !h-10 !w-10 text-brand" aria-label={`Удалить ${promo.code}`}>
+                        <Trash2 size={17} />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+
           <section className="rounded-3xl border border-line bg-surface p-4 sm:p-6">
             <div className="mb-5 flex items-center justify-between gap-3">
               <h2 className="font-display text-xl">Категории</h2>
