@@ -384,7 +384,9 @@ const promoSchema = z
     value: z.number().int().min(1).max(10_000_000),
     maxUses: z.number().int().min(1).max(1_000_000).nullable(),
     /** Действует столько минут с момента создания. null = бессрочно. */
-    durationMinutes: z.number().int().min(1).max(525_600).nullable(),
+    durationMinutes: z.number().int().min(1).max(525_600).nullable().optional(),
+    /** Либо конкретная дата окончания (ISO). */
+    expiresAt: z.string().datetime({ offset: true }).nullable().optional(),
   })
   .refine((promo) => promo.type !== 'PERCENT' || promo.value <= 100, { path: ['value'] });
 
@@ -402,7 +404,11 @@ app.post('/api/admin/promos', requireAdmin, async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: 'Проверьте промокод: скидка в процентах от 1 до 100, количество и срок — целые числа.' });
   }
-  const { code, durationMinutes, ...rest } = parsed.data;
+  const { code, durationMinutes, expiresAt: expiresAtRaw, ...rest } = parsed.data;
+  const expiresAt = expiresAtRaw ? new Date(expiresAtRaw) : durationMinutes ? new Date(Date.now() + durationMinutes * 60_000) : null;
+  if (expiresAt && expiresAt <= new Date()) {
+    return res.status(400).json({ error: 'Дата окончания должна быть в будущем.' });
+  }
   const normalized = normalizeCode(code) || generateCode();
   if (!/^[A-Z0-9А-ЯЁ_-]{3,32}$/.test(normalized)) {
     return res.status(400).json({ error: 'Код: 3–32 символа, буквы, цифры, «-» или «_».' });
@@ -412,7 +418,7 @@ app.post('/api/admin/promos', requireAdmin, async (req, res) => {
       data: {
         ...rest,
         code: normalized,
-        expiresAt: durationMinutes ? new Date(Date.now() + durationMinutes * 60_000) : null,
+        expiresAt,
       },
     });
     res.status(201).json(promo);
