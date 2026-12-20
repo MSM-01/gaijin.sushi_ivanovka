@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { ImagePlus, Languages, LogOut, Plus, Save, Tag, Trash2, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ArrowLeft, ImagePlus, Languages, LogOut, Plus, Save, Tag, Trash2, X } from 'lucide-react';
 import ProductImage from '../components/ProductImage';
 import { apiRequest, uploadBinary } from '../lib/api';
 import { compressImage } from '../lib/image';
@@ -111,11 +112,12 @@ interface PromoForm {
   type: 'PERCENT' | 'FIXED';
   value: string;
   maxUses: string;
+  limitTime: boolean;
   duration: string;
   unit: 'minutes' | 'hours' | 'days';
 }
 
-const blankPromo: PromoForm = { code: '', type: 'PERCENT', value: '', maxUses: '', duration: '', unit: 'hours' };
+const blankPromo: PromoForm = { code: '', type: 'PERCENT', value: '', maxUses: '', limitTime: false, duration: '', unit: 'hours' };
 const UNIT_MINUTES = { minutes: 1, hours: 60, days: 1440 } as const;
 
 function promoStatus(promo: AdminPromo): string {
@@ -277,7 +279,7 @@ export default function AdminPage() {
   const handlePromoSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     await runAction(async () => {
-      const duration = promoForm.duration.trim() ? Number(promoForm.duration) * UNIT_MINUTES[promoForm.unit] : null;
+      const duration = promoForm.limitTime && promoForm.duration.trim() ? Number(promoForm.duration) * UNIT_MINUTES[promoForm.unit] : null;
       await apiRequest('/admin/promos', {
         method: 'POST',
         body: JSON.stringify({
@@ -497,12 +499,18 @@ export default function AdminPage() {
           <p className="text-sm font-bold uppercase tracking-widest text-brand">GAIJIN SUSHI</p>
           <h1 className="mt-1 font-display text-2xl sm:text-3xl">Панель администратора</h1>
         </div>
-        {authenticated && (
-          <button type="button" disabled={busy} onClick={handleLogout} className="btn-secondary">
-            <LogOut size={18} />
-            Выйти
-          </button>
-        )}
+        <div className="flex flex-wrap gap-2">
+          <Link to="/" className="btn-secondary">
+            <ArrowLeft size={18} />
+            В меню
+          </Link>
+          {authenticated && (
+            <button type="button" disabled={busy} onClick={handleLogout} className="btn-secondary">
+              <LogOut size={18} />
+              Выйти
+            </button>
+          )}
+        </div>
       </div>
 
       {error && <p role="alert" className="mb-4 rounded-2xl bg-brand/10 px-4 py-3 font-semibold text-brand">{error}</p>}
@@ -582,24 +590,35 @@ export default function AdminPage() {
                   className="admin-input"
                 />
               </label>
-              <div className="admin-label sm:col-span-2">
-                Срок действия с момента создания (пусто — бессрочно)
-                <div className="flex gap-2">
+              <div className="sm:col-span-2">
+                <label className="flex min-h-11 items-center gap-2 text-sm font-semibold">
                   <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    aria-label="Срок действия"
-                    value={promoForm.duration}
-                    onChange={(event) => setPromoForm({ ...promoForm, duration: event.target.value })}
-                    className="admin-input min-w-0 flex-1"
+                    type="checkbox"
+                    checked={promoForm.limitTime}
+                    onChange={(event) => setPromoForm({ ...promoForm, limitTime: event.target.checked })}
                   />
-                  <select aria-label="Единица срока" value={promoForm.unit} onChange={(event) => setPromoForm({ ...promoForm, unit: event.target.value as PromoForm['unit'] })} className="admin-input !w-auto">
-                    <option value="minutes">минут</option>
-                    <option value="hours">часов</option>
-                    <option value="days">дней</option>
-                  </select>
-                </div>
+                  Ограничить по времени (иначе промокод бессрочный)
+                </label>
+                {promoForm.limitTime && (
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      required
+                      type="number"
+                      min="1"
+                      step="1"
+                      aria-label="Срок действия"
+                      placeholder="Сколько"
+                      value={promoForm.duration}
+                      onChange={(event) => setPromoForm({ ...promoForm, duration: event.target.value })}
+                      className="admin-input min-w-0 flex-1"
+                    />
+                    <select aria-label="Единица срока" value={promoForm.unit} onChange={(event) => setPromoForm({ ...promoForm, unit: event.target.value as PromoForm['unit'] })} className="admin-input !w-auto">
+                      <option value="minutes">минут</option>
+                      <option value="hours">часов</option>
+                      <option value="days">дней</option>
+                    </select>
+                  </div>
+                )}
               </div>
               <button type="submit" disabled={busy} className="btn-primary sm:col-span-2">
                 <Plus size={18} />
