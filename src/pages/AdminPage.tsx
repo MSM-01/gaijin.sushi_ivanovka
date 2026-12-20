@@ -113,11 +113,13 @@ interface PromoForm {
   value: string;
   maxUses: string;
   limitTime: boolean;
+  mode: 'duration' | 'date';
+  until: string;
   duration: string;
   unit: 'minutes' | 'hours' | 'days';
 }
 
-const blankPromo: PromoForm = { code: '', type: 'PERCENT', value: '', maxUses: '', limitTime: false, duration: '', unit: 'hours' };
+const blankPromo: PromoForm = { code: '', type: 'PERCENT', value: '', maxUses: '', limitTime: false, mode: 'duration', until: '', duration: '', unit: 'hours' };
 const UNIT_MINUTES = { minutes: 1, hours: 60, days: 1440 } as const;
 
 function promoStatus(promo: AdminPromo): string {
@@ -279,7 +281,8 @@ export default function AdminPage() {
   const handlePromoSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     await runAction(async () => {
-      const duration = promoForm.limitTime && promoForm.duration.trim() ? Number(promoForm.duration) * UNIT_MINUTES[promoForm.unit] : null;
+      const untilDate = promoForm.limitTime && promoForm.mode === 'date' && promoForm.until ? new Date(promoForm.until) : null;
+      const duration = promoForm.limitTime && promoForm.mode === 'duration' && promoForm.duration.trim() ? Number(promoForm.duration) * UNIT_MINUTES[promoForm.unit] : null;
       await apiRequest('/admin/promos', {
         method: 'POST',
         body: JSON.stringify({
@@ -288,6 +291,7 @@ export default function AdminPage() {
           value: Number(promoForm.value),
           maxUses: promoForm.maxUses.trim() ? Number(promoForm.maxUses) : null,
           durationMinutes: duration,
+          expiresAt: untilDate ? untilDate.toISOString() : null,
         }),
       });
       await loadPromos();
@@ -600,6 +604,22 @@ export default function AdminPage() {
                   Ограничить по времени (иначе промокод бессрочный)
                 </label>
                 {promoForm.limitTime && (
+                  <select aria-label="Способ задать срок" value={promoForm.mode} onChange={(event) => setPromoForm({ ...promoForm, mode: event.target.value as PromoForm['mode'] })} className="admin-input mt-2">
+                    <option value="duration">Через указанное время</option>
+                    <option value="date">До конкретной даты и времени</option>
+                  </select>
+                )}
+                {promoForm.limitTime && promoForm.mode === 'date' && (
+                  <input
+                    required
+                    type="datetime-local"
+                    aria-label="Действует до"
+                    value={promoForm.until}
+                    onChange={(event) => setPromoForm({ ...promoForm, until: event.target.value })}
+                    className="admin-input mt-2"
+                  />
+                )}
+                {promoForm.limitTime && promoForm.mode === 'duration' && (
                   <div className="mt-2 flex gap-2">
                     <input
                       required
