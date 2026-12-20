@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { prisma } from './db.js';
 import { GoPayProvider } from './integrations/gopay.js';
 import { Paloma365Adapter } from './integrations/paloma.js';
+import { discountFor, generateCode, normalizeCode, promoProblem, promoProblemText, redeemPromo } from './promo.js';
 import { translateMenuText, TranslationRateLimitError, TranslationUnavailableError } from './integrations/translate.js';
 
 const app = express();
@@ -376,11 +377,126 @@ app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
   }
 });
 
+const promoSchema = z
+  .object({
+    code: z.string().trim().max(32).optional().default(''),
+    type: z.enum(['PERCENT', 'FIXED']),
+    value: z.number().int().min(1).max(10_000_000),
+    maxUses: z.number().int().min(1).max(1_000_000).nullable(),
+    /** Действует столько минут с момента создания. null = бессрочно. */
+    durationMinutes: z.number().int().min(1).max(525_600).nullable(),
+  })
+  .refine((promo) => promo.type !== 'PERCENT' || promo.value <= 100, { path: ['value'] });
+
+app.get('/api/admin/promos', requireAdmin, async (_req, res) => {
+  try {
+    res.json(await prisma.promoCode.findMany({ orderBy: { createdAt: 'desc' } }));
+  } catch (error) {
+    console.error('admin.promo.list', error);
+    res.status(500).json({ error: 'Не удалось загрузить промокоды.' });
+  }
+});
+
+app.post('/api/admin/promos', requireAdmin, async (req, res) => {
+  const parsed = promoSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Проверьте промокод: скидка в процентах от 1 до 100, количество и срок — целые числа.' });
+  }
+  const { code, durationMinutes, ...rest } = parsed.data;
+  const normalized = normalizeCode(code) || generateCode();
+  if (!/^[A-Z0-9А-ЯЁ_-]{3,32}$/.test(normalized)) {
+    return res.status(400).json({ error: 'Код: 3–32 символа, буквы, цифры, «-» или «_».' });
+  }
+  try {
+    const promo = await prisma.promoCode.create({
+      data: {
+        ...rest,
+        code: normalized,
+        expiresAt: durationMinutes ? new Date(Date.now() + durationMinutes * 60_000) : null,
+      },
+    });
+    res.status(201).json(promo);
+  } catch (error) {
+    if (typeof error === 'object' && error && 'code' in error && error.code === 'P2002') {
+      return res.status(409).json({ error: 'Промокод с таким кодом уже есть.' });
+    }
+    console.error('admin.promo.create', error);
+    res.status(500).json({ error: 'Не удалось создать промокод.' });
+  }
+});
+
+app.patch('/api/admin/promos/:id', requireAdmin, async (req, res) => {
+  const id = getRouteId(req, res);
+  if (!id) return;
+  const parsed = z.object({ active: z.boolean() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Некорректный запрос.' });
+  try {
+    res.json(await prisma.promoCode.update({ where: { id }, data: { active: parsed.data.active } }));
+  } catch (error) {
+    console.error('admin.promo.update', error);
+    res.status(404).json({ error: 'Промокод не найден.' });
+  }
+});
+
+app.delete('/api/admin/promos/:id', requireAdmin, async (req, res) => {
+  const id = getRouteId(req, res);
+  if (!id) return;
+  try {
+    await prisma.promoCode.delete({ where: { id } });
+    res.status(204).end();
+  } catch (error) {
+    console.error('admin.promo.delete', error);
+    res.status(404).json({ error: 'Промокод не найден.' });
+  }
+});
+
+const promoLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 20,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Слишком много попыток. Подождите минуту.' },
+});
+const promoCodeSchema = z.object({ code: z.string().trim().min(1).max(32) });
+
+// Проверка промокода в корзине (использование не списывается).
+app.post('/api/promo/validate', promoLimiter, async (req, res) => {
+  const parsed = promoCodeSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Введите промокод.' });
+  try {
+    const promo = await prisma.promoCode.findUnique({ where: { code: normalizeCode(parsed.data.code) } });
+    if (!promo) return res.status(404).json({ error: 'Такого промокода нет.' });
+    const problem = promoProblem(promo);
+    if (problem) return res.status(409).json({ error: promoProblemText[problem] });
+    res.json({ code: promo.code, type: promo.type, value: promo.value, expiresAt: promo.expiresAt });
+  } catch (error) {
+    console.error('promo.validate', error);
+    res.status(500).json({ error: 'Не удалось проверить промокод.' });
+  }
+});
+
+// Списание одного использования при оформлении заказа.
+app.post('/api/promo/redeem', promoLimiter, async (req, res) => {
+  const parsed = promoCodeSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Введите промокод.' });
+  try {
+    const code = normalizeCode(parsed.data.code);
+    if (!(await redeemPromo(code))) {
+      return res.status(409).json({ error: 'Промокод больше не действует: истёк срок или закончилось количество.' });
+    }
+    res.status(204).end();
+  } catch (error) {
+    console.error('promo.redeem', error);
+    res.status(500).json({ error: 'Не удалось применить промокод.' });
+  }
+});
+
 // Server-side order creation. Prices are always read from the database, never trusted from the browser.
 app.post('/api/orders', async (req, res) => {
   const schema = z.object({
     tableNumber: z.number().int().positive().optional(),
     comment: z.string().max(500).optional().default(''),
+    promoCode: z.string().trim().max(32).optional(),
     items: z.array(z.object({ productId: z.string().min(1), quantity: z.number().int().min(1).max(99) })).min(1).max(50)
   });
   const parsed = schema.safeParse(req.body);
@@ -406,6 +522,20 @@ app.post('/api/orders', async (req, res) => {
       : null;
     if (parsed.data.tableNumber && !table) return res.status(400).json({ error: 'Unknown table.' });
 
+    let discount = 0;
+    let promoCode: string | null = null;
+    if (parsed.data.promoCode) {
+      const promo = await prisma.promoCode.findUnique({ where: { code: normalizeCode(parsed.data.promoCode) } });
+      if (!promo) return res.status(400).json({ error: 'Такого промокода нет.' });
+      const problem = promoProblem(promo);
+      if (problem) return res.status(409).json({ error: promoProblemText[problem] });
+      if (!(await redeemPromo(promo.code))) {
+        return res.status(409).json({ error: 'Промокод больше не действует.' });
+      }
+      discount = discountFor(promo, total);
+      promoCode = promo.code;
+    }
+
     const order = await prisma.order.create({
       data: {
         publicNumber: `GS-${Date.now().toString(36).toUpperCase()}`,
@@ -413,14 +543,16 @@ app.post('/api/orders', async (req, res) => {
         tableNumber: table?.number,
         customerComment: parsed.data.comment,
         subtotalKgs: total,
-        totalKgs: total,
+        totalKgs: total - discount,
+        discountKgs: discount,
+        promoCode,
         items: { create: lines }
       },
       include: { items: true }
     });
 
     // Do not send the order to Paloma365 here. It must wait for verified payment.
-    res.status(201).json({ orderId: order.id, orderNumber: order.publicNumber, amountKgs: total, paymentStatus: order.paymentStatus });
+    res.status(201).json({ orderId: order.id, orderNumber: order.publicNumber, amountKgs: order.totalKgs, paymentStatus: order.paymentStatus });
   } catch (error) {
     console.error('order.create', error);
     res.status(500).json({ error: 'Could not create order.' });

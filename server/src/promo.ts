@@ -1,114 +1,49 @@
-import { Router } from 'express';
-import { prisma } from './db';            // ПОДСТРОИТЬ: откуда у вас экспортируется PrismaClient
-import { requireAdmin } from './auth';    // ПОДСТРОИТЬ: ваш middleware проверки админа
+import { randomBytes } from 'node:crypto';
+import type { PromoCode } from '@prisma/client';
+import { prisma } from './db.js';
 
-export const promoPublic = Router();
-export const promoAdmin = Router();
-
-const normalize = (c: unknown) => String(c ?? '').trim().toUpperCase();
-
-export function calcDiscount(type: 'PERCENT' | 'FIXED', value: number, subtotal: number) {
-  const raw = type === 'PERCENT' ? Math.floor((subtotal * value) / 100) : value;
-  return Math.max(0, Math.min(raw, subtotal));
+export function normalizeCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/\s+/g, '');
 }
 
-async function findUsable(code: string) {
-  const promo = await prisma.promoCode.findUnique({ where: { code } });
-  if (!promo || !promo.active) return { error: 'not_found' as const };
-  if (promo.expiresAt && promo.expiresAt < new Date()) return { error: 'expired' as const };
-  if (promo.maxUses !== null && promo.usedCount >= promo.maxUses) return { error: 'exhausted' as const };
-  return { promo };
+/** Читаемый случайный код без похожих символов (0/O, 1/I). */
+export function generateCode(length = 8): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = randomBytes(length);
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
 
-// ---------- Публичные ----------
+export type PromoProblem = 'inactive' | 'expired' | 'exhausted';
 
-// Проверка кода (ничего не списывает)
-promoPublic.post('/validate', async (req, res) => {
-  const code = normalize(req.body.code);
-  const subtotal = Number(req.body.subtotal) || 0;
-  const r = await findUsable(code);
-  if ('error' in r) return res.status(400).json({ error: r.error });
-  const { promo } = r;
-  res.json({
-    code: promo.code,
-    type: promo.type,
-    value: promo.value,
-    discount: calcDiscount(promo.type, promo.value, subtotal),
-  });
-});
-
-// Списание одного использования (при показе чека кассиру)
-promoPublic.post('/redeem', async (req, res) => {
-  const code = normalize(req.body.code);
-  const subtotal = Number(req.body.subtotal) || 0;
-  const r = await findUsable(code);
-  if ('error' in r) return res.status(400).json({ error: r.error });
-  const { promo } = r;
-
-  // атомарно: не даст уйти за лимит при одновременных запросах
-  const upd = await prisma.promoCode.updateMany({
-    where: {
-      id: promo.id,
-      active: true,
-      ...(promo.maxUses !== null ? { usedCount: { lt: promo.maxUses } } : {}),
-    },
-    data: { usedCount: { increment: 1 } },
-  });
-  if (upd.count === 0) return res.status(400).json({ error: 'exhausted' });
-
-  res.json({
-    code: promo.code,
-    type: promo.type,
-    value: promo.value,
-    discount: calcDiscount(promo.type, promo.value, subtotal),
-  });
-});
-
-// ---------- Админка ----------
-
-promoAdmin.use(requireAdmin);
-
-promoAdmin.get('/', async (_req, res) => {
-  res.json(await prisma.promoCode.findMany({ orderBy: { createdAt: 'desc' } }));
-});
-
-function parseBody(b: any) {
-  const code = normalize(b.code);
-  const type = b.type === 'FIXED' ? 'FIXED' : 'PERCENT';
-  const value = Math.floor(Number(b.value));
-  const maxUses = b.maxUses === null || b.maxUses === '' || b.maxUses === undefined
-    ? null : Math.floor(Number(b.maxUses));
-  const expiresAt = b.expiresAt ? new Date(b.expiresAt) : null;
-
-  if (!/^[A-Z0-9_-]{3,32}$/.test(code)) return { error: 'Код: 3–32 символа, латиница, цифры, - или _' };
-  if (!Number.isFinite(value) || value < 1) return { error: 'Значение должно быть больше 0' };
-  if (type === 'PERCENT' && value > 100) return { error: 'Процент не может быть больше 100' };
-  if (maxUses !== null && (!Number.isFinite(maxUses) || maxUses < 1)) return { error: 'Количество должно быть ≥ 1' };
-  if (expiresAt && isNaN(expiresAt.getTime())) return { error: 'Неверная дата' };
-  return { data: { code, type, value, maxUses, expiresAt, active: b.active !== false } };
+export function promoProblem(promo: PromoCode, now = new Date()): PromoProblem | null {
+  if (!promo.active) return 'inactive';
+  if (promo.expiresAt && promo.expiresAt <= now) return 'expired';
+  if (promo.maxUses !== null && promo.usedCount >= promo.maxUses) return 'exhausted';
+  return null;
 }
 
-promoAdmin.post('/', async (req, res) => {
-  const p = parseBody(req.body);
-  if ('error' in p) return res.status(400).json({ error: p.error });
-  try {
-    res.status(201).json(await prisma.promoCode.create({ data: p.data }));
-  } catch {
-    res.status(409).json({ error: 'Такой код уже существует' });
-  }
-});
+export const promoProblemText: Record<PromoProblem, string> = {
+  inactive: 'Промокод недействителен.',
+  expired: 'Срок действия промокода истёк.',
+  exhausted: 'Промокод уже использован максимальное число раз.',
+};
 
-promoAdmin.patch('/:id', async (req, res) => {
-  const p = parseBody(req.body);
-  if ('error' in p) return res.status(400).json({ error: p.error });
-  try {
-    res.json(await prisma.promoCode.update({ where: { id: Number(req.params.id) }, data: p.data }));
-  } catch {
-    res.status(404).json({ error: 'Не найден или код уже занят' });
-  }
-});
+export function discountFor(promo: Pick<PromoCode, 'type' | 'value'>, total: number): number {
+  const raw = promo.type === 'PERCENT' ? Math.floor((total * promo.value) / 100) : promo.value;
+  return Math.max(0, Math.min(total, raw));
+}
 
-promoAdmin.delete('/:id', async (req, res) => {
-  await prisma.promoCode.delete({ where: { id: Number(req.params.id) } }).catch(() => null);
-  res.status(204).end();
-});
+/**
+ * Атомарно списывает одно использование. Возвращает false, если промокод
+ * неактивен, истёк или лимит исчерпан (в том числе при гонке двух заказов).
+ */
+export async function redeemPromo(code: string): Promise<boolean> {
+  const affected = await prisma.$executeRaw`
+    UPDATE "PromoCode"
+    SET "usedCount" = "usedCount" + 1, "updatedAt" = NOW()
+    WHERE "code" = ${code}
+      AND "active" = true
+      AND ("expiresAt" IS NULL OR "expiresAt" > NOW())
+      AND ("maxUses" IS NULL OR "usedCount" < "maxUses")`;
+  return affected > 0;
+}

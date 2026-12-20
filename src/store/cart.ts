@@ -3,7 +3,6 @@ import { persist } from 'zustand/middleware';
 import { useMemo } from 'react';
 import type { L10n, Product } from '../data/menu';
 import { useMenuStore } from './menu';
-import { usePromo } from './promo';
 
 export const MAX_QTY = 99;
 
@@ -14,34 +13,43 @@ export interface OrderLine {
   name?: L10n;
 }
 
+export interface AppliedPromo {
+  code: string;
+  type: 'PERCENT' | 'FIXED';
+  value: number;
+  /** Использование уже списано на сервере (при оформлении заказа). */
+  redeemed?: boolean;
+}
+
+export function promoDiscount(promo: AppliedPromo | null, total: number): number {
+  if (!promo) return 0;
+  const raw = promo.type === 'PERCENT' ? Math.floor((total * promo.value) / 100) : promo.value;
+  return Math.max(0, Math.min(total, raw));
+}
+
 export interface Order {
   id: string;
   createdAt: string;
   lines: OrderLine[];
-  /** Сумма к оплате (уже со скидкой) */
+  /** Сумма к оплате (уже со скидкой). */
   total: number;
-  /** Сумма до скидки (нет у старых заказов) */
   subtotal?: number;
-  promoCode?: string;
   discount?: number;
-}
-
-export interface OrderPromo {
   promoCode?: string;
-  discount?: number;
 }
 
 interface CartState {
   /** productId -> quantity */
   lines: Record<string, number>;
   order: Order | null;
+  promo: AppliedPromo | null;
+  setPromo: (promo: AppliedPromo | null) => void;
+  markPromoRedeemed: () => void;
   add: (id: string, qty?: number) => void;
   setQty: (id: string, qty: number) => void;
   remove: (id: string) => void;
   clear: () => void;
-  /** Вернёт существующий заказ, если createOrder вернул бы именно его (ничего не изменилось) */
-  peekOrder: (promo?: OrderPromo) => Order | null;
-  createOrder: (promo?: OrderPromo) => Order | null;
+  createOrder: () => Order | null;
   clearOrder: () => void;
 }
 
@@ -54,20 +62,28 @@ export interface CartItemData {
 export interface CartSummary {
   items: CartItemData[];
   count: number;
+  /** Сумма без скидки. */
   total: number;
+  discount: number;
+  /** Сумма к оплате со скидкой. */
+  payable: number;
 }
 
-export function summarize(lines: Record<string, number>): CartSummary {
+export function summarize(lines: Record<string, number>, promo: AppliedPromo | null = null): CartSummary {
   const items: CartItemData[] = [];
   for (const [id, qty] of Object.entries(lines)) {
     const product = useMenuStore.getState().products.find((item) => item.id === id);
     if (!product || product.available === false || qty <= 0) continue;
     items.push({ product, qty, sum: product.price * qty });
   }
+  const total = items.reduce((n, i) => n + i.sum, 0);
+  const discount = promoDiscount(promo, total);
   return {
     items,
     count: items.reduce((n, i) => n + i.qty, 0),
-    total: items.reduce((n, i) => n + i.sum, 0),
+    total,
+    discount,
+    payable: total - discount,
   };
 }
 
@@ -90,26 +106,15 @@ function nextOrderId(): string {
   return `G-${day}-${String(n).padStart(3, '0')}`;
 }
 
-function isSameOrder(
-  existing: Order,
-  lines: Record<string, number>,
-  summary: CartSummary,
-  promo?: OrderPromo,
-): boolean {
-  return (
-    existing.lines.length === summary.items.length &&
-    existing.lines.every((l) => lines[l.id] === l.qty) &&
-    (existing.subtotal ?? existing.total) === summary.total &&
-    (existing.promoCode ?? '') === (promo?.promoCode ?? '') &&
-    (existing.discount ?? 0) === (promo?.discount ?? 0)
-  );
-}
-
 export const useCart = create<CartState>()(
   persist(
     (set, get) => ({
       lines: {},
       order: null,
+      promo: null,
+
+      setPromo: (promo) => set({ promo }),
+      markPromoRedeemed: () => set((s) => (s.promo ? { promo: { ...s.promo, redeemed: true } } : s)),
 
       add: (id, qty = 1) =>
         set((s) => ({
@@ -131,26 +136,20 @@ export const useCart = create<CartState>()(
           return { lines: next };
         }),
 
-      clear: () => {
-        set({ lines: {} });
-        usePromo.getState().clear();
-      },
+      clear: () => set({ lines: {}, promo: null }),
 
-      peekOrder: (promo) => {
-        const summary = summarize(get().lines);
-        const existing = get().order;
-        if (summary.items.length === 0 || !existing) return null;
-        return isSameOrder(existing, get().lines, summary, promo) ? existing : null;
-      },
-
-      createOrder: (promo) => {
-        const summary = summarize(get().lines);
+      createOrder: () => {
+        const summary = summarize(get().lines, get().promo);
         if (summary.items.length === 0) return null;
         const existing = get().order;
-        // Если корзина и промокод не менялись с момента последнего чека — оставляем тот же номер.
-        if (existing && isSameOrder(existing, get().lines, summary, promo)) return existing;
-
-        const discount = Math.max(0, Math.min(promo?.discount ?? 0, summary.total));
+        // Если корзина не менялась с момента последнего чека — оставляем тот же номер.
+        if (existing) {
+          const same =
+            existing.lines.length === summary.items.length &&
+            existing.lines.every((l) => get().lines[l.id] === l.qty) &&
+            existing.total === summary.payable;
+          if (same) return existing;
+        }
         const order: Order = {
           id: nextOrderId(),
           createdAt: new Date().toISOString(),
@@ -160,29 +159,28 @@ export const useCart = create<CartState>()(
             price: i.product.price,
             name: i.product.name,
           })),
-          subtotal: summary.total,
-          total: summary.total - discount,
-          ...(discount > 0 && promo?.promoCode ? { promoCode: promo.promoCode, discount } : {}),
+          total: summary.payable,
+          ...(summary.discount > 0
+            ? { subtotal: summary.total, discount: summary.discount, promoCode: get().promo?.code }
+            : {}),
         };
         set({ order });
         return order;
       },
 
-      clearOrder: () => {
-        set({ order: null });
-        usePromo.getState().clear();
-      },
+      clearOrder: () => set({ order: null, promo: null }),
     }),
     {
       name: 'gaijin-cart',
       version: 1,
-      partialize: (s) => ({ lines: s.lines, order: s.order }),
+      partialize: (s) => ({ lines: s.lines, order: s.order, promo: s.promo }),
     },
   ),
 );
 
 export function useCartSummary(): CartSummary {
   const lines = useCart((s) => s.lines);
+  const promo = useCart((s) => s.promo);
   const products = useMenuStore((s) => s.products);
-  return useMemo(() => summarize(lines), [lines, products]);
+  return useMemo(() => summarize(lines, promo), [lines, promo, products]);
 }
