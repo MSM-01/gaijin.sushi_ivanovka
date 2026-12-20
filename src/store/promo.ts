@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
 export type AppliedPromo = { code: string; type: 'PERCENT' | 'FIXED'; value: number };
+export type PromoError = 'not_found' | 'expired' | 'exhausted' | 'network' | 'unknown';
 
 export const calcDiscount = (p: AppliedPromo | null, subtotal: number) => {
   if (!p) return 0;
@@ -9,16 +10,20 @@ export const calcDiscount = (p: AppliedPromo | null, subtotal: number) => {
   return Math.max(0, Math.min(raw, subtotal));
 };
 
-const ERRORS: Record<string, string> = {
-  not_found: 'Промокод не найден',
-  expired: 'Срок действия промокода истёк',
-  exhausted: 'Промокод уже использован максимальное число раз',
-};
+const toError = (code: unknown): PromoError =>
+  code === 'not_found' || code === 'expired' || code === 'exhausted' ? code : 'unknown';
+
+const post = (url: string, body: unknown) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 
 type State = {
   applied: AppliedPromo | null;
-  apply: (code: string, subtotal: number) => Promise<string | null>; // null = успех, иначе текст ошибки
-  redeem: (subtotal: number) => Promise<string | null>;
+  apply: (code: string, subtotal: number) => Promise<PromoError | null>;
+  redeem: (subtotal: number) => Promise<PromoError | null>;
   clear: () => void;
 };
 
@@ -28,36 +33,28 @@ export const usePromo = create<State>()(
       applied: null,
       async apply(code, subtotal) {
         try {
-          const r = await fetch('/api/promo/validate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, subtotal }),
-          });
-          const j = await r.json();
-          if (!r.ok) return ERRORS[j.error] ?? 'Не удалось применить промокод';
+          const r = await post('/api/promo/validate', { code, subtotal });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) return toError(j.error);
           set({ applied: { code: j.code, type: j.type, value: j.value } });
           return null;
         } catch {
-          return 'Нет связи с сервером';
+          return 'network';
         }
       },
       async redeem(subtotal) {
         const p = get().applied;
         if (!p) return null;
         try {
-          const r = await fetch('/api/promo/redeem', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: p.code, subtotal }),
-          });
+          const r = await post('/api/promo/redeem', { code: p.code, subtotal });
           if (!r.ok) {
             const j = await r.json().catch(() => ({}));
             set({ applied: null });
-            return ERRORS[j.error] ?? 'Промокод больше не действует';
+            return toError(j.error);
           }
           return null;
         } catch {
-          return 'Нет связи с сервером';
+          return 'network';
         }
       },
       clear: () => set({ applied: null }),
